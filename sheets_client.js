@@ -3,6 +3,7 @@ const fs = require('fs');
 const http = require('http');
 const url = require('url');
 const config = require('./config');
+const { currencyAmounts } = require('./currency');
 
 const SHEET_ID = config.google.sheetId;
 const OAUTH_CLIENT_PATH = './oauth-client.json';
@@ -87,6 +88,12 @@ const COLUMNS_SALE = [
   'reminderSentPlaceholder',
   'overdueSentPlaceholder',
   'finalNoticeSentPlaceholder',
+  // T..W — appended at the end so existing columns (and the Apps Scripts
+  // that read them by position) do not move.
+  'amountEur',
+  'amountPln',
+  'exchangeRate',
+  'totalPln',
 ];
 
 const HEADERS_SALE = [
@@ -98,6 +105,10 @@ const HEADERS_SALE = [
   'Reminder sent',
   'Overdue email sent',
   'Final notice sent',
+  'Kwota EUR',
+  'Kwota PLN',
+  'Kurs',
+  'Razem PLN',
 ];
 
 // Base columns for incoming (Zakupy / Subject2) — trimmed set
@@ -284,6 +295,10 @@ function colValue(col, inv) {
     case 'reminderSentPlaceholder':   return '';
     case 'overdueSentPlaceholder':    return '';
     case 'finalNoticeSentPlaceholder': return '';
+    case 'amountEur':               return currencyAmounts(inv.currency, inv.grossAmount, inv._rate).eur;
+    case 'amountPln':               return currencyAmounts(inv.currency, inv.grossAmount, inv._rate).pln;
+    case 'exchangeRate':            return currencyAmounts(inv.currency, inv.grossAmount, inv._rate).rate;
+    case 'totalPln':                return currencyAmounts(inv.currency, inv.grossAmount, inv._rate).totalPln;
     default:                        return '';
   }
 }
@@ -292,6 +307,10 @@ function invoiceToRow(inv, extraColumns, baseCols) {
   const base = baseCols || COLUMNS;
   const cols = extraColumns ? [...extraColumns, ...base] : base;
   return cols.map((col) => colValue(col, inv));
+}
+
+function invoiceToSaleRow(inv) {
+  return invoiceToRow(inv, EXTRA_SALE_COLUMNS, COLUMNS_SALE);
 }
 
 async function ensureSheet(sheets, sheetTitle) {
@@ -536,11 +555,60 @@ function computeMissingHeaders(currentHeaders, expectedHeaders) {
   };
 }
 
+const SALE_TITLE = 'Sprzedaż (Subject1)';
+const CURRENCY_HEADERS = ['Kwota EUR', 'Kwota PLN', 'Kurs', 'Razem PLN'];
+
+// Current state of the sales sheet for the currency backfill. conflict is set
+// when T..W already hold somebody else's columns.
+async function readCurrencyColumns(auth) {
+  const sheets = google.sheets({ version: 'v4', auth });
+  const data = await sheets.spreadsheets.values.get({
+    spreadsheetId: SHEET_ID, range: `'${SALE_TITLE}'`, valueRenderOption: 'UNFORMATTED_VALUE',
+  });
+  return parseCurrencyColumns(data.data.values || []);
+}
+
+function parseCurrencyColumns(rawRows) {
+  const allCols = [...EXTRA_SALE_COLUMNS, ...COLUMNS_SALE];
+  const start = allCols.indexOf('amountEur');
+  const ksefIdx = allCols.indexOf('ksefNumber');
+  const header = rawRows[0] || [];
+  const isBlank = (v) => v === undefined || v === null || v === '';
+  const headerOk = CURRENCY_HEADERS.every((h, i) => header[start + i] === h);
+  const headerBlank = header.slice(start).every(isBlank);
+  const dataPresent = rawRows.slice(1).some(r => r.slice(start).some(v => !isBlank(v)));
+  let conflict = '';
+  if (!headerOk && !headerBlank) conflict = `row 1 from column T: ${JSON.stringify(header.slice(start))}`;
+  else if (!headerOk && dataPresent) conflict = 'there is data in T or further right without our headers';
+
+  const rows = rawRows.slice(1).map((r, i) => ({
+    rowNumber: i + 2,
+    invoiceNumber: coerceCellText(r[0]),
+    ksefNumber: coerceCellText(r[ksefIdx]),
+    filled: !isBlank(r[start + 3]),
+  })).filter(r => r.invoiceNumber || r.ksefNumber);
+  return { conflict, rows };
+}
+
+// updates: [{ rowNumber, values: [eur, pln, rate, total] }]
+async function writeCurrencyColumns(auth, updates) {
+  if (!updates.length) return;
+  const sheets = google.sheets({ version: 'v4', auth });
+  await sheets.spreadsheets.values.batchUpdate({
+    spreadsheetId: SHEET_ID,
+    requestBody: {
+      valueInputOption: 'RAW',
+      data: updates.map(u => ({ range: `'${SALE_TITLE}'!T${u.rowNumber}:W${u.rowNumber}`, values: [u.values] })),
+    },
+  });
+}
+
 async function ensureSaleHeaderColumns(auth) {
   const sheetTitle = 'Sprzedaż (Subject1)';
   const sheets = google.sheets({ version: 'v4', auth });
   const meta = await sheets.spreadsheets.get({ spreadsheetId: SHEET_ID });
-  if (!meta.data.sheets.find((s) => s.properties.title === sheetTitle)) return;
+  const sheet = meta.data.sheets.find((s) => s.properties.title === sheetTitle);
+  if (!sheet) return;
 
   const expectedHeaders = [...EXTRA_SALE_HEADERS, ...HEADERS_SALE];
   const data = await sheets.spreadsheets.values.get({
@@ -550,6 +618,19 @@ async function ensureSaleHeaderColumns(auth) {
   const currentHeaders = (data.data.values && data.data.values[0]) || [];
   const diff = computeMissingHeaders(currentHeaders, expectedHeaders);
   if (!diff) return;
+
+  // Writing past the grid edge is an error, so widen the sheet first
+  const columnCount = sheet.properties.gridProperties?.columnCount;
+  if (columnCount && columnCount < expectedHeaders.length) {
+    await sheets.spreadsheets.batchUpdate({
+      spreadsheetId: SHEET_ID,
+      requestBody: {
+        requests: [{ appendDimension: {
+          sheetId: sheet.properties.sheetId, dimension: 'COLUMNS', length: expectedHeaders.length - columnCount,
+        } }],
+      },
+    });
+  }
 
   const startCol = String.fromCharCode(65 + diff.startColIndex);
   await sheets.spreadsheets.values.update({
@@ -617,6 +698,7 @@ module.exports = {
   updateCorrectiveDriveLink, updateOutgoingDriveLink, updateIncomingDriveLink,
   parseSaleRowsForReminders, parseContactsRows, computeMissingHeaders,
   normalizeSheetDate, coerceCellText,
+  readCurrencyColumns, parseCurrencyColumns, writeCurrencyColumns, invoiceToSaleRow,
   ensureSaleHeaderColumns, getSaleRowsForReminders, getContacts,
   markReminderSent, markOverdueSent, markFinalNoticeSent,
 };

@@ -37,6 +37,13 @@ const ROLA = {
   '5': 'Wystawca',
 };
 
+const countryNames = new Intl.DisplayNames(['pl'], { type: 'region' });
+
+function countryName(code) {
+  if (!code) return '';
+  try { return countryNames.of(code); } catch { return code; }
+}
+
 function g(obj, ...keys) {
   for (const k of keys) {
     if (obj?.[k] !== undefined) obj = obj[k];
@@ -75,6 +82,22 @@ function parseInvoice(parsed) {
     }
   }
 
+  // 0% rates are split into three fields: domestic, intra-EU supply, export
+  for (const [field, rateLabel] of [['P_13_6_1', '0% KR'], ['P_13_6_2', '0% WDT'], ['P_13_6_3', '0% EX']]) {
+    const net = g(fa, field);
+    if (net !== '') vatRows.push({ rateLabel, net, vat: '0', gross: (parseFloat(net) || 0).toFixed(2) });
+  }
+
+  // P_14_xW — VAT converted to PLN, present on foreign-currency invoices
+  const vatPlnFields = Object.keys(fa || {}).filter(k => /^P_14_\d+W$/.test(k));
+  const vatPln = vatPlnFields.length
+    ? vatPlnFields.reduce((sum, k) => sum + (parseFloat(g(fa, k)) || 0), 0).toFixed(2)
+    : '';
+
+  const exchangeRates = [...new Set(
+    [g(fa, 'KursWalutyZ'), ...lines.map(l => g(l, 'KursWaluty'))].map(Number).filter(n => n > 0)
+  )];
+
   const wz = g(fa, 'WZ');
   const orders = [].concat(fa?.WarunkiTransakcji?.[0]?.Zamowienia || []).map(z => ({
     date: g(z, 'DataZamowienia'),
@@ -100,6 +123,7 @@ function parseInvoice(parsed) {
     name: g(p3raw, 'DaneIdentyfikacyjne', 0, 'Nazwa'),
     addr1: g(p3raw, 'Adres', 0, 'AdresL1'),
     addr2: g(p3raw, 'Adres', 0, 'AdresL2'),
+    country: countryName(g(p3raw, 'Adres', 0, 'KodKraju')),
     nrKlienta: g(p3raw, 'NrKlienta'),
     rola: ROLA[g(p3raw, 'Rola')] || '',
   } : null;
@@ -119,6 +143,9 @@ function parseInvoice(parsed) {
     isPaid, paymentDate,
     currency: g(fa, 'KodWaluty') || 'PLN',
     grossTotal: g(fa, 'P_15'),
+    exchangeRates, vatPln,
+    deliveryDate: g(fa, 'P_6'),
+    isWdt: g(fa, 'P_13_6_2') !== '',
     payForm, bankAcc, swift, bankName,
     seller: {
       eori: g(seller, 'NrEORI'),
@@ -127,6 +154,8 @@ function parseInvoice(parsed) {
       name: g(seller?.DaneIdentyfikacyjne?.[0], 'Nazwa'),
       addr1: g(seller?.Adres?.[0], 'AdresL1'),
       addr2: g(seller?.Adres?.[0], 'AdresL2'),
+      country: countryName(g(seller?.Adres?.[0], 'KodKraju')),
+      corrCountry: countryName(g(seller?.AdresKoresp?.[0], 'KodKraju')),
       corrAddr1: g(seller?.AdresKoresp?.[0], 'AdresL1'),
       corrAddr2: g(seller?.AdresKoresp?.[0], 'AdresL2'),
       gln: g(seller?.Adres?.[0], 'GLN'),
@@ -137,6 +166,10 @@ function parseInvoice(parsed) {
       name: g(buyer?.DaneIdentyfikacyjne?.[0], 'Nazwa'),
       addr1: g(buyer?.Adres?.[0], 'AdresL1'),
       addr2: g(buyer?.Adres?.[0], 'AdresL2'),
+      vatUe: `${g(buyer?.DaneIdentyfikacyjne?.[0], 'KodUE')}${g(buyer?.DaneIdentyfikacyjne?.[0], 'NrVatUE')}`,
+      foreignId: g(buyer?.DaneIdentyfikacyjne?.[0], 'NrID'),
+      country: countryName(g(buyer?.Adres?.[0], 'KodKraju')),
+      corrCountry: countryName(g(buyer?.AdresKoresp?.[0], 'KodKraju')),
       corrAddr1: g(buyer?.AdresKoresp?.[0], 'AdresL1'),
       corrAddr2: g(buyer?.AdresKoresp?.[0], 'AdresL2'),
       nrKlienta: g(buyer, 'NrKlienta'),
@@ -275,24 +308,28 @@ function generatePdf(inv, ksefNumber) {
     const drawParty = (label, party, px, startY) => {
       let py = startY;
       B(11).fillColor('black').text(label, px, py, { width: pW }); py += 18;
+      const idLine = party.nip ? `NIP: ${party.nip}`
+        : party.vatUe ? `Numer VAT-UE: ${party.vatUe}`
+        : party.foreignId ? `Identyfikator podatkowy: ${party.foreignId}`
+        : 'NIP: ';
       if (party.eori) {
         R(8).fillColor(CLR_GRAY).text(`Numer EORI: ${party.eori}`, px, py, { width: pW }); py += 13;
       }
       if (party.vatPrefix) {
         R(8).fillColor(CLR_GRAY).text(`Prefiks VAT: ${party.vatPrefix}`, px, py, { width: pW }); py += 13;
       }
-      R(8).fillColor(CLR_GRAY).text(`NIP: ${party.nip}`, px, py, { width: pW }); py += 13;
+      R(8).fillColor(CLR_GRAY).text(idLine, px, py, { width: pW }); py += 13;
       R(8).fillColor(CLR_GRAY).text(`Nazwa: ${party.name}`, px, py, { width: pW }); py += 18;
       R(8).fillColor(CLR_GRAY).text('Adres', px, py, { width: pW }); py += 13;
       if (party.addr1) { R(8).fillColor(CLR_GRAY).text(party.addr1, px, py, { width: pW }); py += 13; }
       if (party.addr2) { R(8).fillColor(CLR_GRAY).text(party.addr2, px, py, { width: pW }); py += 13; }
-      R(8).fillColor(CLR_GRAY).text('Polska', px, py, { width: pW }); py += 13;
+      if (party.country) { R(8).fillColor(CLR_GRAY).text(party.country, px, py, { width: pW }); py += 13; }
       if (party.corrAddr1 || party.corrAddr2) {
         py += 5;
         R(8).fillColor(CLR_GRAY).text('Adres do korespondencji', px, py, { width: pW }); py += 13;
         if (party.corrAddr1) { R(8).fillColor(CLR_GRAY).text(party.corrAddr1, px, py, { width: pW }); py += 13; }
         if (party.corrAddr2) { R(8).fillColor(CLR_GRAY).text(party.corrAddr2, px, py, { width: pW }); py += 13; }
-        R(8).fillColor(CLR_GRAY).text('Polska', px, py, { width: pW }); py += 13;
+        if (party.corrCountry) { R(8).fillColor(CLR_GRAY).text(party.corrCountry, px, py, { width: pW }); py += 13; }
       }
       if (party.gln) {
         R(8).fillColor(CLR_GRAY).text(`GLN: ${party.gln}`, px, py, { width: pW }); py += 13;
@@ -351,7 +388,7 @@ function generatePdf(inv, ksefNumber) {
       R(8).fillColor(CLR_GRAY).text('Adres', L + pW + 24, p3rY, { width: pW }); p3rY += 13;
       if (p3.addr1) { R(8).fillColor(CLR_GRAY).text(p3.addr1, L + pW + 24, p3rY, { width: pW }); p3rY += 13; }
       if (p3.addr2) { R(8).fillColor(CLR_GRAY).text(p3.addr2, L + pW + 24, p3rY, { width: pW }); p3rY += 13; }
-      R(8).fillColor(CLR_GRAY).text('Polska', L + pW + 24, p3rY, { width: pW }); p3rY += 16;
+      if (p3.country) { R(8).fillColor(CLR_GRAY).text(p3.country, L + pW + 24, p3rY, { width: pW }); p3rY += 16; }
       if (p3.nrKlienta) {
         R(8).fillColor(CLR_GRAY).text('Dane kontaktowe', L + pW + 24, p3rY, { width: pW }); p3rY += 13;
         R(8).fillColor(CLR_GRAY).text(`Numer klienta: ${p3.nrKlienta}`, L + pW + 24, p3rY, { width: pW }); p3rY += 13;
@@ -515,6 +552,14 @@ function generatePdf(inv, ksefNumber) {
     inv.vatRows.forEach((r, i) => {
       y = drawVRow([i + 1, r.rateLabel, num(r.net), num(r.vat), num(r.gross)], y, false);
     });
+    if (inv.currency !== 'PLN' && (inv.vatPln || inv.exchangeRates.length === 1)) {
+      const parts = [];
+      if (inv.exchangeRates.length === 1) parts.push(`Kurs waluty: ${String(inv.exchangeRates[0]).replace('.', ',')}`);
+      if (inv.vatPln) parts.push(`Kwota podatku w PLN: ${num(inv.vatPln)}`);
+      y += 6;
+      R(8).fillColor(CLR_GRAY).text(parts.join('    '), L, y, { width: W, align: 'right' });
+      y += 8;
+    }
     y += 18;
 
     // ── ROZLICZENIE ──────────────────────────────────────────────────────
