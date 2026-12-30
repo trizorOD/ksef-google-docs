@@ -8,6 +8,7 @@ const { authorize, writeOutgoing, writeIncoming, getExistingOutgoing, getExistin
 const { uploadPdf } = require('./drive_client');
 const { runReminders } = require('./reminders');
 const { parseInvoice, generatePdf } = require('./pdf_generator');
+const { resolveRate } = require('./currency');
 
 const app = express();
 app.use(express.json());
@@ -47,6 +48,16 @@ async function enrichWithPdfs(invoices, ksefClient, auth, label) {
       if (data.dueDate)    inv._dueDate = data.dueDate;
       if (data.payForm)    inv._payForm = data.payForm;
       if (data.isPaid)     inv._paymentStatus = 'Paid';
+
+      if (label === 'Outgoing' && data.currency !== 'PLN') {
+        try {
+          const { rate, source } = await resolveRate(data);
+          inv._rate = rate;
+          addLog(`${label}: ${inv.invoiceNumber} ${data.currency} rate ${rate} (${source})`);
+        } catch (err) {
+          addLog(`${label}: WARNING — no exchange rate for ${inv.invoiceNumber}, "Razem PLN" left blank: ${err.message}`);
+        }
+      }
 
       const pdfBuffer = await generatePdf(data, ksefNum);
       inv._driveLink = await uploadPdf(auth, pdfBuffer, `${ksefNum}.pdf`);
