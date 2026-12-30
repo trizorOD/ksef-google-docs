@@ -33,7 +33,7 @@ function stopOnConflict({ conflict }) {
 
   const client = await createSession();
   const meta = new Map();
-  for await (const page of invoiceMetadataPages(client, 'Subject1', from, to)) {
+  for await (const page of invoiceMetadataPages(client, 'Subject1', from, to, 250)) {
     for (const inv of page) if (inSheet.has(inv.ksefNumber)) meta.set(inv.ksefNumber, inv);
   }
 

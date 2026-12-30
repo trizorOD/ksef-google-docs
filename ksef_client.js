@@ -211,7 +211,7 @@ async function createSession() {
 }
 
 // Async generator — yields one page of invoice metadata at a time
-async function* invoiceMetadataPages(client, subjectType, fromDate, toDate) {
+async function* invoiceMetadataPages(client, subjectType, fromDate, toDate, pageSize = 20) {
   const chunks = splitDateRange(fromDate, toDate);
   console.log(`KSeF: fetching ${subjectType} from ${fromDate} to ${toDate} (${chunks.length} chunk(s))`);
 
@@ -221,7 +221,6 @@ async function* invoiceMetadataPages(client, subjectType, fromDate, toDate) {
     // used previously is silently ignored by the API, which just re-returns page 0
     // forever, so every date range beyond one page went missing.
     let pageNumber = 0;
-    const pageSize = 20;
     let hasMore = true;
     const seenNums = new Set();
 
